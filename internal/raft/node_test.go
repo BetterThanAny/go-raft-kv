@@ -1653,6 +1653,70 @@ func TestLinearizableGetDefaultReadTimeout(t *testing.T) {
 	}
 }
 
+// 先扣住其他节点的回复，确保读请求在退位或停机后才收到回复。
+func TestLinearizableGetRechecksNodeDuringQuorum(t *testing.T) {
+	for _, action := range []string{"stepdown", "stop"} {
+		t.Run(action, func(t *testing.T) {
+			transport := &blockingAppendTransport{
+				started: make(chan string, 2),
+				release: make(chan struct{}),
+			}
+			node := newTestNodeWithDeps(t, &mockStore{hs: storage.HardState{CurrentTerm: 1}}, newStubSM(), transport)
+			node.role = Leader
+			node.leaderID = node.id
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := node.LinearizableGet(ctx, "k")
+				done <- err
+			}()
+			for range node.peerAddrs {
+				select {
+				case <-transport.started:
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for read requests")
+				}
+			}
+			if action == "stop" {
+				node.Stop()
+			} else {
+				node.stepDown(2, "n2")
+			}
+			close(transport.release)
+
+			// 退位时要告诉客户端新主节点的地址，停机时则返回停机错误。
+			select {
+			case err := <-done:
+				if action == "stop" {
+					if !errors.Is(err, ErrNodeStopped) {
+						t.Fatalf("expected ErrNodeStopped, got %v", err)
+					}
+					return
+				}
+				var hint NotLeaderError
+				if !errors.As(err, &hint) || hint.LeaderID != "n2" || hint.LeaderAddress != "n2" {
+					t.Fatalf("expected NotLeader with n2 leader hint, got %v", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("read did not finish after peers replied")
+			}
+		})
+	}
+}
+
+// 本机仍是主节点且其他节点都失联时，保留原来的多数节点不可达错误。
+func TestLinearizableGetReportsUnreachableQuorumAsLeader(t *testing.T) {
+	node := newTestNode(t, &mockStore{hs: storage.HardState{CurrentTerm: 1}})
+	node.role = Leader
+	node.leaderID = node.id
+	_, _, err := node.LinearizableGet(context.Background(), "k")
+	if err == nil || err.Error() != "leader cannot contact quorum" {
+		t.Fatalf("expected quorum failure, got %v", err)
+	}
+}
+
 func TestLinearizableGetReturnsNotLeaderWhenSteppingDownWhileWaitingForApply(t *testing.T) {
 	store := &mockStore{
 		hs: storage.HardState{CurrentTerm: 2, CommitIndex: 1},

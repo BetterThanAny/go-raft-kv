@@ -1297,12 +1297,12 @@ func (n *Node) ensureQuorum(ctx context.Context) (uint64, error) {
 	barrierCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// 两个通知已能区分是否拿到多数回复，无需再共享一份结果。
 	var (
 		mu       sync.Mutex
 		acked    = 1 // count self
 		failed   = 0
 		target   = n.quorum()
-		ackedAt  bool
 		quorumCh = make(chan struct{}, 1)
 		doneCh   = make(chan struct{}, 1)
 	)
@@ -1311,7 +1311,6 @@ func (n *Node) ensureQuorum(ctx context.Context) (uint64, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if acked >= target {
-			ackedAt = true
 			select {
 			case quorumCh <- struct{}{}:
 			default:
@@ -1349,28 +1348,28 @@ func (n *Node) ensureQuorum(ctx context.Context) (uint64, error) {
 		}(peerID)
 	}
 
+	// 等待回复期间可能已经退位，两条路径都要先核对节点状态和任期。
+	var hasQuorum bool
 	select {
 	case <-quorumCh:
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		if n.stopped {
-			return 0, ErrNodeStopped
-		}
-		if n.role != Leader || n.currentTerm != term {
-			return 0, n.notLeaderLocked()
-		}
-		mu.Lock()
-		ok := ackedAt
-		mu.Unlock()
-		if !ok {
-			return 0, errors.New("leader cannot contact quorum")
-		}
-		return term, nil
+		hasQuorum = true
 	case <-doneCh:
-		return 0, errors.New("leader cannot contact quorum")
 	case <-ctx.Done():
 		return 0, ctx.Err()
 	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.stopped {
+		return 0, ErrNodeStopped
+	}
+	if n.role != Leader || n.currentTerm != term {
+		return 0, n.notLeaderLocked()
+	}
+	if !hasQuorum {
+		return 0, errors.New("leader cannot contact quorum")
+	}
+	return term, nil
 }
 
 func (n *Node) advanceCommitLocked() {
